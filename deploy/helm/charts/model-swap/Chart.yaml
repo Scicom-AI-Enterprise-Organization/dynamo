@@ -5,8 +5,9 @@ description: |
   edit of spec.model. A download gate fetches and checks the new weights on every node first. When only the
   weights change, the controller reloads them into the running engines in seconds (pause, load, resume, check;
   rolled back on any failure). Otherwise it brings the new model up at a low --gpu-memory-utilization beside the
-  old one on the same GPUs, removes the old one once the Dynamo frontend routes to the new copy, brings the new
-  model up at full size, then removes the small copy. Callers keep one --served-model-name throughout.
+  old one on the same GPUs, removes the old one once the Dynamo frontend routes to the new copy and the copy answers
+  a real completion pinned to it, brings the new model up at full size, then removes the small copy. Callers keep
+  one --served-model-name throughout.
   With a cache store, each node's compile cache is seeded before a slot starts, so an engine returning to a
   node it was lent from starts warm (best effort; a failure means a normal cold load).
 
@@ -19,9 +20,9 @@ description: |
   it, deleted with it, reloaded with it), joining the slot's runtime namespace so the frontend's prefill router
   uses both.
 type: application
-version: 0.4.1
+version: 0.5.0
 # appVersion tracks the controller code in controller/ (shipped in a ConfigMap, run on a stock python image).
-appVersion: "0.4.1"
+appVersion: "0.5.0"
 keywords:
   - dynamo
   - vllm
