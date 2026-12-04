@@ -13,9 +13,11 @@ Every change starts with the download gate (Fetching): a Job on each node of the
 
   Bridge, for everything else:
     full(old, 0.70)                       serving
-    + bridge(new, 0.27)                   Bridging     both serve once the frontend routes to the bridge
-    - full(old)                           DrainingOld  prefill scaled to 0 first, then the slot; wait until its pods are gone
-    + full(new, 0.70)                     Loading      bridge + new full serve
+    + bridge(new, 0.27)                   Bridging     both serve once the frontend routes to the bridge and the
+                                                       bridge answers a real completion pinned to it
+    - full(old)                           DrainingOld  prefills scaled to 0 first (its own and its extra prefill's),
+                                                       then the slot; wait until its pods are gone
+    + full(new, 0.70)                     Loading      bridge + new full serve (the full verified like the bridge)
     - bridge(new)                         Finalizing
     full(new, 0.70)                       Serving
 
@@ -62,6 +64,9 @@ LINK_ROOT = "/data/hf/swap"
 HF_ROOT = "/data/hf"
 CACHE_VOLUME = "compile-cache"     # the graph's volume (a hostPath) mounted as the engines' compile cache
 CACHE_TIMEOUT = 300.0              # longest an engine start waits for seeding (main sets it from the chart)
+# A slot the frontend routes to must also answer real completions pinned to its own prefill(s) and decode before the
+# swap retires anything for it. Each try is one tick; this many failed tries count as the slot failing.
+VERIFY_TRIES = 3
 
 DEFAULTS = {
     "frontendGraph": "lab",
@@ -449,11 +454,51 @@ def _slot(s: dict, swap: str, kind: str, gen: int, now: float, snapshot: str, at
             "shape": shape_hash(s), "snapshot": snapshot, "since": now, "attempts": attempts}
 
 
-def _wait(slot: dict, slots: dict, timeout: float, now: float, acts: list) -> str:
-    """acked | timeout | failed | wait. Asks main to probe a slot the frontend lists but has not routed to yet."""
+def _verify(slot: dict, st: dict, acts: list) -> str:
+    """acked | failed | wait for a slot the frontend already routes to: it must answer a real completion pinned to its
+    own prefill(s) and decode, through every frontend pod (main's ("verify", slot, params) action; main writes the
+    outcome to status.verify.last). Being routed to is not enough: an engine that loads garbage or fails every request
+    is routed to all the same, and retiring the old slot for it would leave nothing that answers."""
+    key = f"{slot['slot']}@{slot['since']}"
+    v = st.get("verify") or {}
+    if v.get("key") != key:
+        v = {"key": key, "slot": slot["slot"], "tries": 0}
+    v = dict(v)
+    st["verify"] = v
+    last = v.get("last") or {}
+    if v["tries"] and last.get("try") == v["tries"]:
+        if last.get("ok"):
+            return "acked"
+        if v["tries"] >= VERIFY_TRIES:
+            return "failed"
+    v["tries"] += 1
+    acts.append(("verify", slot["slot"], {"key": key, "try": v["tries"]}))
+    return "wait"
+
+
+def _failure(r: str, st: dict) -> str:
+    """How a slot failed, for messages: the last completion check's reason when that is what failed."""
+    last = (st.get("verify") or {}).get("last") or {}
+    if r == "failed" and last and not last.get("ok"):
+        return f"failed a real completion pinned to it ({last.get('why') or 'no reason'})"
+    return r
+
+
+def _waiting(slot: dict, st: dict, fallback: str) -> str:
+    """The message while a slot is not ready to move on: its completion check, when that is what runs."""
+    v = st.get("verify") or {}
+    if v.get("slot") == slot["slot"] and v.get("key") == f"{slot['slot']}@{slot['since']}" and v.get("tries"):
+        return (f"{slot['slot']} is routed to; checking it answers a completion pinned to it "
+                f"(try {v['tries']} of {VERIFY_TRIES})")
+    return fallback
+
+
+def _wait(slot: dict, slots: dict, timeout: float, now: float, acts: list, st: dict) -> str:
+    """acked | timeout | failed | wait. Asks main to probe a slot the frontend lists but has not routed to yet, then to
+    check one it routes to with completions pinned to it (_verify)."""
     o = slots.get(slot["slot"]) or {}
     if o.get("state") == "ready" and o.get("acked"):
-        return "acked"
+        return _verify(slot, st, acts)
     if o.get("state") == "failed":
         return "failed"
     if now - slot["since"] > timeout:
@@ -470,7 +515,10 @@ def decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: flo
     prefill DGDs this swap already has; preflight_extra(pct) checks the extra prefill's cards (default: preflight).
     Returns (actions, new_status); actions are (\"create\", kind, slot) / (\"retire\", slot) / (\"delete\", slot) /
     (\"probe\", slot, model) / (\"job\", key, mode, params) / (\"reload\", slot, params) /
-    (\"extra-create\", name, slot, worker hash) / (\"extra-delete\", name)."""
+    (\"extra-create\", name, slot, worker hash) / (\"extra-delete\", name) / (\"verify\", slot, {key, try}): main
+    sends completions pinned to the slot and writes the outcome to status.verify.last ({try, ok, why, probes}).
+    slots[name][\"extraPrefill\"]: \"present\" while a pod of the slot's extra prefill exists, so a retired slot's decode
+    is deleted only once both its prefills have drained."""
     acts, st = _decide(swap, spec, status, slots, preflight, now, jobs, cache_store)
     s = with_defaults(spec)
     if extra_config(s):
@@ -581,11 +629,14 @@ def _decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: fl
         return True
 
     def remove(name):
-        """Take a slot away without cutting requests: its prefill first (scaled to 0), the whole slot only once that
-        prefill pod is gone. A slot without a prefill is an incomplete worker set, so the frontend stops picking it at
-        once, while requests already prefilled there finish on its decode (which then drains 60 s on delete).
-        Deleting both at once cut requests caught between prefill and decode (2026-11-21, 3 x 503 \"no backend
-        worker available\"). Returns (gone, what it waits for)."""
+        """Take a slot away without cutting requests: its prefills first (its own scaled to 0, its extra prefill
+        deleted by _reconcile_extra in the same step), the whole slot only once both prefill pods are gone. A slot
+        without a prefill is an incomplete worker set, so the frontend stops picking it at once, while requests already
+        prefilled there finish on its decode (which then drains 60 s on delete). Deleting both at once cut requests
+        caught between prefill and decode (2026-11-21, 3 x 503 \"no backend worker available\"). The extra prefill
+        joins the slot's runtime namespace and drains on its own (graceful shutdown, up to 60 s), so the decode waits
+        for it too: deleting the decode while the extra still finishes prefills would strand them. Returns (gone, what
+        it waits for)."""
         o = slots.get(name) or {}
         now_state = o.get("state", "missing")
         if now_state == "missing":
@@ -593,9 +644,12 @@ def _decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: fl
         if now_state == "terminating":
             return False, "its pods are exiting"
         if o.get("retired"):
-            if o.get("prefill", "missing") == "missing":
+            own, extra = o.get("prefill", "missing"), o.get("extraPrefill", "missing")
+            if own == "missing" and extra == "missing":
                 acts.append(("delete", name))
-                return False, "prefill gone; deleting the slot"
+                return False, "prefills gone; deleting the slot"
+            if own == "missing":
+                return False, "prefill gone; waiting for its extra prefill to drain and exit"
             return False, "prefill scaled to 0; waiting for it to exit"
         if now_state == "failed" or not o.get("listed"):
             acts.append(("delete", name))
@@ -799,19 +853,21 @@ def _decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: fl
             remove(bridge["slot"])
             st.update(phase="Finalizing", message=f"spec is back to {active['model']}; removing {bridge['slot']}")
             return acts, _finish(st, slots)
-        r = _wait(bridge, slots, timeout, now, acts)
+        r = _wait(bridge, slots, timeout, now, acts, st)
         if r == "acked":
             remove(active["slot"])
             publish(bridge["slot"])
             st.update(phase="DrainingOld", old=active, active=None,
-                      message=f"frontend routes to {bridge['slot']}; retiring {active['slot']}, prefill first")
+                      message=f"{bridge['slot']} is routed to and answered a completion pinned to it; retiring "
+                              f"{active['slot']}, prefills first")
         elif r in ("timeout", "failed"):
             remove(bridge["slot"])
             st.update(phase="Finalizing", failedHash=bridge["hash"],
-                      lastFailure=f"bridge {bridge['slot']} ({bridge['model']}) {r}; kept {active['slot']}",
-                      message=f"bridge {r}; still serving {active['model']}")
+                      lastFailure=f"bridge {bridge['slot']} ({bridge['model']}) {_failure(r, st)}; kept {active['slot']}",
+                      message=f"bridge {_failure(r, st)}; still serving {active['model']}"[:300])
         else:
-            st["message"] = f"waiting for the frontend to route to {bridge['slot']} ({state(bridge['slot'])})"
+            st["message"] = _waiting(bridge, st, f"waiting for the frontend to route to {bridge['slot']} "
+                                                f"({state(bridge['slot'])})")
         return acts, _finish(st, slots)
 
     if phase == "DrainingOld":
@@ -844,7 +900,7 @@ def _decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: fl
             if create("full", cand, s["steady"]["gpumemPercentage"]):
                 st.update(next=cand, message=f"retrying {cand['slot']} (attempt {cand['attempts']})")
             return acts, _finish(st, slots)
-        r = _wait(nxt, slots, timeout, now, acts)
+        r = _wait(nxt, slots, timeout, now, acts, st)
         if r == "acked":
             done = {k: v for k, v in nxt.items() if k not in ("since", "attempts")}
             st.update(active=done, next=None, failedHash=None)
@@ -854,6 +910,7 @@ def _decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: fl
             else:
                 st.update(phase="Serving", message=f"serving {done['model']} from {done['slot']}")
         elif r in ("timeout", "failed"):
+            r = _failure(r, st)
             acts.append(("delete", nxt["slot"]))
             if nxt["attempts"] <= int(s["fullRetries"]):
                 st.update(next={**nxt, "retiring": True}, message=f"{nxt['slot']} {r}; retrying")
@@ -865,7 +922,8 @@ def _decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: fl
                 st.update(phase="Failed", next=None, failedHash=nxt["hash"],
                           lastFailure=f"{nxt['slot']} {r} {nxt['attempts']}x", message=f"{nxt['slot']} {r}")
         else:
-            st["message"] = f"waiting for the frontend to route to {nxt['slot']} ({state(nxt['slot'])})"
+            st["message"] = _waiting(nxt, st, f"waiting for the frontend to route to {nxt['slot']} "
+                                             f"({state(nxt['slot'])})")
         return acts, _finish(st, slots)
 
     if phase == "Finalizing":

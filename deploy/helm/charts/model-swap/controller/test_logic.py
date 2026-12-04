@@ -32,15 +32,23 @@ class World:
     job: ticks a node Job takes. compatible(old, new) says what the gate finds."""
 
     def __init__(self, load=3, ack=2, exit=2, job=1, fail=(), fetch_fail=(), reload_fail=(),
-                 compatible=lambda old, new: True, seed="ok", store=True):
+                 compatible=lambda old, new: True, seed="ok", store=True, verify_fail=(), extra_exit=None):
         self.load, self.ack, self.exit, self.job, self.fail = load, ack, exit, job, set(fail)
         self.seed, self.store = seed, store             # seed: ok | fail | hang (what the cache-seed Jobs do)
         self.fetch_fail, self.reload_fail, self.compatible = set(fetch_fail), set(reload_fail), compatible
         self.slots, self.jobs, self.links, self.t, self.log, self.status = {}, {}, {}, 0, [], {}
         self.extras, self.last_reload, self.extra_busy = {}, None, ""
+        # verify_fail: {slot: how many completion checks fail before one passes (a large number: always)}.
+        self.verify_fail = dict(verify_fail) if isinstance(verify_fail, dict) else {n: 10**6 for n in verify_fail}
+        self.verifies: list = []
+        # An extra prefill's pods drain after its DGD is deleted: {name: (slot, deleted at)}, extra_exit ticks.
+        self.extra_exit = exit if extra_exit is None else extra_exit
+        self.extras_draining: dict = {}
 
     def view(self):
         out = {}
+        draining = {sl for sl, t0 in self.extras_draining.values() if self.t - t0 < self.extra_exit}
+        extra_of = {x["slot"] for x in self.extras.values()} | draining
         for n, x in self.slots.items():
             ret = x["ret"] is not None
             prefill = "missing" if ret and self.t - x["ret"] >= self.exit else "present"
@@ -58,6 +66,8 @@ class World:
                 out[n] = {"state": "ready" if age >= self.load else "pending", "listed": age >= self.load,
                           "acked": age >= self.load + self.ack, "retired": False, "prefill": "present",
                           "hash": x["hash"]}
+        for n, v in out.items():
+            v["extraPrefill"] = "present" if n in extra_of else "missing"
         return out
 
     def job_view(self):
@@ -114,8 +124,18 @@ class World:
                 self.extras[a[1]].update(labeled=True, owned=True)
                 self.log.append(("adopt-extra", a[1]))
             elif a[0] == "extra-delete" and a[1] in self.extras:
-                del self.extras[a[1]]
+                self.extras_draining[a[1]] = (self.extras.pop(a[1])["slot"], self.t)
                 self.log.append(("-extra", a[1]))
+            elif a[0] == "verify":
+                assert self.view()[a[1]]["acked"], f"{a[1]} checked before the frontend routes to it"
+                left = self.verify_fail.get(a[1], 0)
+                ok = left <= 0
+                if not ok:
+                    self.verify_fail[a[1]] = left - 1
+                self.status["verify"] = {**self.status["verify"], "last": {
+                    "try": a[2]["try"], "ok": ok, "why": "" if ok else "500 but no count: 'garbage'"}}
+                self.verifies.append((a[1], a[2]["try"], ok))
+                self.log.append(("verify", a[1], ok))
             elif a[0] == "retire" and a[1] in self.slots and self.slots[a[1]]["ret"] is None:
                 self.slots[a[1]]["ret"] = self.t
                 self.log.append(("r", a[1]))
@@ -153,6 +173,11 @@ class World:
 
     def slot_events(self):
         return [e for e in self.log if e[0] in ("+", "r", "-")]
+
+    def extra_drained(self, slot):
+        """Has every pod of the slot's extra prefill exited (or did it never have one)?"""
+        return not any(sl == slot and self.t - t0 < self.extra_exit for sl, t0 in self.extras_draining.values()) \
+            and not any(x["slot"] == slot for x in self.extras.values())
 
 
 def serving(model):
@@ -514,3 +539,96 @@ def test_disabling_the_extra_prefill_deletes_it():
     assert list(w.extras) == ["sw-prefill2-f1"]
     w.run(spec(V1), serving(V1))
     assert w.extras == {} and w.status["extra"] == {"enabled": False, "name": None}
+
+
+# ---------------------------------------------------------------- 2026-12: drain the extra prefill, verify before retiring
+
+
+def test_old_slot_decode_waits_for_its_extra_prefill_to_drain():
+    """The extra prefill is deleted with the slot's own prefill, and drains on its own (up to 60 s). The slot's decode
+    goes only once both prefills' pods are gone: before, it went as soon as the slot's own prefill had exited, while
+    the extra could still be handing prefills to it."""
+    w = World(exit=2, extra_exit=6)
+    w.run(extra_spec(V1), serving(V1))
+    events = []
+    while not serving(V2)(w):
+        n = len(w.log)
+        w.step(extra_spec(V2))
+        events += [(e, w.t - 1) for e in w.log[n:]]
+    order = [e for e, _ in events if e[0] in ("r", "-extra", "-") and "f1" in e[1]]
+    assert order == [("r", "lab-sw-f1"), ("-extra", "sw-prefill2-f1"), ("-", "lab-sw-f1")]
+    t_extra = next(t for e, t in events if e == ("-extra", "sw-prefill2-f1"))
+    t_del = next(t for e, t in events if e == ("-", "lab-sw-f1"))
+    assert t_del - t_extra >= 6, "decode deleted while the extra prefill was still draining"
+
+
+def test_waits_for_the_extra_prefill_even_when_the_own_prefill_exits_first():
+    st = {"phase": "DrainingOld", "gen": 2,
+          "old": {"slot": "lab-sw-f1", "kind": "full", "model": V1, "snapshot": snap(V1), "hash": "h1", "since": 0},
+          "bridge": {"slot": "lab-sw-b2", "kind": "bridge", "model": V2, "snapshot": snap(V2), "hash": "h2",
+                     "since": 0}}
+    slots = {"lab-sw-f1": {"state": "pending", "listed": False, "acked": False, "retired": True,
+                           "prefill": "missing", "extraPrefill": "present"},
+             "lab-sw-b2": {"state": "ready", "listed": True, "acked": True, "retired": False, "prefill": "present"}}
+    acts, new = logic.decide("sw", spec(V2), st, slots, lambda pct: (True, ""), 1, {})
+    assert ("delete", "lab-sw-f1") not in acts and "extra prefill to drain" in new["message"]
+    slots["lab-sw-f1"]["extraPrefill"] = "missing"
+    acts, new = logic.decide("sw", spec(V2), st, slots, lambda pct: (True, ""), 2, {})
+    assert ("delete", "lab-sw-f1") in acts
+    # A main without the field (an older controller's view) behaves as before.
+    del slots["lab-sw-f1"]["extraPrefill"]
+    assert ("delete", "lab-sw-f1") in logic.decide("sw", spec(V2), st, slots, lambda pct: (True, ""), 2, {})[0]
+
+
+def test_nothing_is_retired_before_the_new_slot_answers_a_pinned_completion():
+    w = World()
+    w.run(V1, serving(V1))
+    w.log.clear()
+    w.run(V2, serving(V2))
+    seq = [e for e in w.log if e[0] in ("verify", "r")]
+    assert seq == [("verify", "lab-sw-b2", True), ("r", "lab-sw-f1"),
+                   ("verify", "lab-sw-f2", True), ("r", "lab-sw-b2")]
+
+
+def test_bridge_that_fails_real_completions_is_dropped_and_the_old_slot_keeps_serving():
+    w = World(verify_fail={"lab-sw-b2"})
+    w.run(V1, serving(V1))
+    w.log.clear()
+    w.run(V2, lambda w: w.status.get("phase") == "Serving" and w.status.get("failedHash"))
+    assert [v[:2] for v in w.verifies if v[0] == "lab-sw-b2"] == [("lab-sw-b2", 1), ("lab-sw-b2", 2), ("lab-sw-b2", 3)]
+    assert ("r", "lab-sw-f1") not in w.log, "the old slot was retired for a bridge that never answered"
+    assert w.status["active"]["model"] == V1 and list(w.slots) == ["lab-sw-f1"]
+    assert "failed a real completion pinned to it" in w.status["lastFailure"]
+    assert w.acked() == ["lab-sw-f1"]
+    # The same spec is not retried; a new edit is.
+    w.step(V2)
+    assert w.status["phase"] == "Serving" and len(w.slots) == 1
+
+
+def test_one_failed_check_is_retried():
+    w = World(verify_fail={"lab-sw-b2": 1})
+    w.run(V1, serving(V1))
+    w.run(V2, serving(V2))
+    assert [v for v in w.verifies if v[0] == "lab-sw-b2"] == [("lab-sw-b2", 1, False), ("lab-sw-b2", 2, True)]
+
+
+def test_the_message_says_when_the_completion_check_runs():
+    w = World(verify_fail={"lab-sw-b2"})
+    w.run(V1, serving(V1))
+    w.run(V2, lambda w: any(v[0] == "lab-sw-b2" for v in w.verifies))
+    assert w.status["message"] == "lab-sw-b2 is routed to; checking it answers a completion pinned to it (try 1 of 3)"
+
+
+def test_full_that_fails_real_completions_keeps_the_bridge():
+    w = World(verify_fail={"lab-sw-f2"})
+    w.run(V1, serving(V1))
+    w.run(V2, lambda w: w.status.get("phase") == "Degraded")
+    assert w.status["bridge"]["slot"] == "lab-sw-b2" and "lab-sw-b2" in w.acked()
+    assert ("r", "lab-sw-b2") not in w.log
+    assert "failed a real completion pinned to it" in w.status["lastFailure"]
+
+
+def test_first_slot_is_verified_before_it_counts_as_serving():
+    w = World(verify_fail={"lab-sw-f1"})
+    w.run(V1, lambda w: w.status.get("phase") == "Failed")
+    assert w.status["failedHash"] and not w.status.get("active")

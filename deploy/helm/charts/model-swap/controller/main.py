@@ -61,13 +61,20 @@ def http_get(url: str, timeout: float = 5) -> str | None:
         return None
 
 
-def probe(fe_ip: str, served: str) -> str:
+def probe(fe_ip: str, served: str, pin: tuple[str, str] | None = None, request_id: str = "") -> str:
     """"200" when the frontend answers and the answer counts (greedy "1 2 3 4 5 ..."): a canary for weights that
-    load but are garbage. Else what went wrong."""
+    load but are garbage. Else what went wrong. pin: (prefill instance id, decode instance id) to send it to one
+    worker pair (the frontend fails the request rather than route it elsewhere when a pinned worker is gone)."""
     body = json.dumps({"model": served, "max_tokens": 24, "temperature": 0,
                        "messages": [{"role": "user", "content": "Count from 1 to 20, separated by spaces."}]}).encode()
-    req = urllib.request.Request(f"http://{fe_ip}:8000/v1/chat/completions", data=body,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if pin:
+        # dp ranks too: without them a pinned worker of unknown DP rank fails the request.
+        headers.update({"x-dynamo-prefill-instance-id": pin[0], "x-dynamo-worker-instance-id": pin[1],
+                        "x-dynamo-dp-rank": "0", "x-dynamo-prefill-dp-rank": "0"})
+    if request_id:
+        headers["x-request-id"] = request_id
+    req = urllib.request.Request(f"http://{fe_ip}:8000/v1/chat/completions", data=body, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=90) as r:
             text = (json.loads(r.read()).get("choices") or [{}])[0].get("message", {}).get("content") or ""
@@ -290,7 +297,7 @@ def frontends(s: dict) -> list:
 
 
 def frontend_view(fe_ips: list[str]) -> list[dict]:
-    """Per frontend pod: {dynamo namespace: {component: instance_id}} of generate endpoints, and the worker ids it
+    """Per frontend pod: {dynamo namespace: {component: {instance ids}}} of generate endpoints, and the worker ids it
     has routed to."""
     views = []
     for ip in fe_ips:
@@ -299,7 +306,7 @@ def frontend_view(fe_ips: list[str]) -> list[dict]:
         try:
             for i in (json.loads(h).get("instances") or []) if h else []:
                 if i.get("endpoint") == "generate":
-                    inst.setdefault(i["namespace"], {})[i["component"]] = str(i["instance_id"])
+                    inst.setdefault(i["namespace"], {}).setdefault(i["component"], set()).add(str(i["instance_id"]))
         except (ValueError, KeyError):
             pass
         routed = set(re.findall(r'^dynamo_frontend_worker_last_\w+\{[^}]*worker_id="(\d+)"', m or "", re.M))
@@ -307,24 +314,46 @@ def frontend_view(fe_ips: list[str]) -> list[dict]:
     return views
 
 
-def slot_view(slot: str, views: list[dict]) -> tuple[bool, bool, str | None]:
-    """(listed, acked, decode instance id) of one slot across all frontend pods."""
+def slot_view(slot: str, views: list[dict]) -> tuple[bool, bool, str | None, list[str]]:
+    """(listed, acked, decode instance id, prefill instance ids) of one slot across all frontend pods. The prefills are
+    the slot's own and its extra prefill, which registers in the slot's runtime namespace."""
     if not views:
-        return False, False, None
+        return False, False, None, []
     listed = acked = True
-    decode_id = None
+    decode_id, prefills = None, set()
     for v in views:
-        comps = {}
+        comps: dict = {}
         for ns, c in v["instances"].items():
             if ns.rsplit("-", 1)[0] == f"{NS}-{slot}":
-                comps.update(c)
+                for comp, ids in c.items():
+                    comps.setdefault(comp, set()).update(ids)
         if "prefill" not in comps or "backend" not in comps:
             listed = acked = False
             continue
-        decode_id = comps["backend"]
+        decode_id = sorted(comps["backend"])[0]
+        prefills |= comps["prefill"]
         if decode_id not in v["routed"]:
             acked = False
-    return listed, acked and listed, decode_id
+    return listed, acked and listed, decode_id, sorted(prefills)
+
+
+def verify_slot(slot: str, decode_id: str | None, prefills: list[str], fe_ips: list[str], served: str,
+                params: dict) -> dict:
+    """The check before anything is retired for a slot: through every frontend pod, one completion pinned to each of
+    the slot's prefills and its decode, every one of which must answer and count. The outcome decide() reads from
+    status.verify.last."""
+    out = {"try": params["try"], "ok": False}
+    if not fe_ips or not decode_id or not prefills:
+        return {**out, "why": f"nothing to pin: {len(fe_ips)} frontends, decode {decode_id}, prefills {prefills}"}
+    # In parallel, so a hung engine holds the loop at most one probe timeout (90 s), well inside the liveness probe.
+    pairs = [(ip, pid) for ip in fe_ips for pid in prefills]
+    with ThreadPoolExecutor(len(pairs)) as ex:
+        res = list(ex.map(lambda x: probe(x[0], served, (x[1], decode_id),
+                                          f"dms-verify-{slot}-{params['try']}-{x[1]}"[:120]), pairs))
+    probes = {f"{ip} {pid}>{decode_id}": r for (ip, pid), r in zip(pairs, res)}
+    bad = {k: v for k, v in probes.items() if v != "200"}
+    return {**out, "ok": not bad, "probes": probes,
+            "why": "" if not bad else "; ".join(f"{k}: {v}" for k, v in bad.items())[:300]}
 
 
 def merge_diff(old: dict, new: dict) -> dict:
@@ -378,23 +407,27 @@ def reconcile(cr: dict) -> None:
     # Pods by the graph label the Dynamo operator sets on every pod of a DGD (podTemplate labels are not relied on).
     mine = re.compile(rf"^{re.escape(s['frontendGraph'])}-{re.escape(name)}-[fb]\d+$")
     pods: dict = {}
+    extra_pods: dict = {}       # by extra prefill DGD name; its pods outlive the DGD while they drain
     for p in core.list_namespaced_pod(NS, label_selector=G_LABEL).items:
         g = (p.metadata.labels or {}).get(G_LABEL)
         if g in dgds or mine.match(g or ""):
             pods.setdefault(g, []).append(_api(p))
+        elif extra_re.match(g or ""):
+            extra_pods.setdefault(g, []).append(_api(p))
     fe = frontends(s)
     views = frontend_view([p.status.pod_ip for p in fe])
     slots = {}
     for sl in set(dgds) | {k for k in pods if k}:
-        listed, acked, decode_id = slot_view(sl, views)
+        listed, acked, decode_id, prefill_ids = slot_view(sl, views)
         prefill_pods = [p for p in pods.get(sl, [])
                         if (p["metadata"].get("labels") or {}).get("nvidia.com/dynamo-component-type") == "prefill"]
         # The slot's worker hash: the extra prefill joins the slot's runtime namespace with it.
         worker_hash = next(((p["metadata"].get("labels") or {}).get("nvidia.com/dynamo-worker-hash") for p in pods.get(sl, [])
                             if (p["metadata"].get("labels") or {}).get("nvidia.com/dynamo-worker-hash")), "")
         slots[sl] = {"state": logic.slot_state(dgds.get(sl), pods.get(sl, [])), "listed": listed, "acked": acked,
-                     "decode": decode_id, "retired": retired(dgds.get(sl)), "hash": worker_hash,
-                     "prefill": "present" if prefill_pods else "missing"}
+                     "decode": decode_id, "prefills": prefill_ids, "retired": retired(dgds.get(sl)),
+                     "hash": worker_hash, "prefill": "present" if prefill_pods else "missing",
+                     "extraPrefill": "present" if extra_pods.get(logic.extra_prefill_name(name, sl)) else "missing"}
 
     cache: list = []
 
@@ -448,6 +481,12 @@ def reconcile(cr: dict) -> None:
             co.patch_namespaced_custom_object(DGD_GROUP, DGD_VERSION, NS, DGD_PLURAL, act[1],
                                               {"spec": {"components": comps}})
             log(f"{name}: retired slot {act[1]}: prefill scaled to 0")
+        elif act[0] == "verify":
+            o = slots.get(act[1]) or {}
+            out = verify_slot(act[1], o.get("decode"), o.get("prefills") or [], [p.status.pod_ip for p in fe],
+                              s["servedModelName"], act[2])
+            new["verify"] = {**(new.get("verify") or {}), "last": out}
+            log(f"{name}: completion check {act[2]['try']} of {act[1]}: {'ok' if out['ok'] else out['why']}")
         elif act[0] == "probe":
             with ThreadPoolExecutor(8) as ex:
                 res = list(ex.map(lambda ip: probe(ip, s["servedModelName"]), [p.status.pod_ip for p in fe] * 4))
