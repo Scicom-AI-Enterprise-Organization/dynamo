@@ -67,6 +67,11 @@ CACHE_TIMEOUT = 300.0              # longest an engine start waits for seeding (
 # A slot the frontend routes to must also answer real completions pinned to its own prefill(s) and decode before the
 # swap retires anything for it. Each try is one tick; this many failed tries count as the slot failing.
 VERIFY_TRIES = 3
+# Longest a retired slot's decode waits, once its own prefill has exited, for its extra prefill's pods to drain and
+# exit. Graceful shutdown is 60 s and the pods' termination grace period 100 s, so a healthy extra is gone well inside
+# this; past it (a pod stuck terminating on the extra's node) the slot is deleted anyway, with a warning in status,
+# rather than hold the swap.
+EXTRA_DRAIN_TIMEOUT = 300.0
 
 DEFAULTS = {
     "frontendGraph": "lab",
@@ -640,6 +645,9 @@ def _decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: fl
         o = slots.get(name) or {}
         now_state = o.get("state", "missing")
         if now_state == "missing":
+            (st.get("draining") or {}).pop(name, None)
+            if not st.get("draining"):
+                st.pop("draining", None)
             return True, "gone"
         if now_state == "terminating":
             return False, "its pods are exiting"
@@ -649,7 +657,18 @@ def _decide(swap: str, spec: dict, status: dict, slots: dict, preflight, now: fl
                 acts.append(("delete", name))
                 return False, "prefills gone; deleting the slot"
             if own == "missing":
-                return False, "prefill gone; waiting for its extra prefill to drain and exit"
+                since = (st.get("draining") or {}).get(name)
+                if since is None:
+                    st["draining"] = {**(st.get("draining") or {}), name: now}
+                    since = now
+                waited = now - float(since)
+                if waited < EXTRA_DRAIN_TIMEOUT:
+                    return False, (f"prefill gone; waiting for its extra prefill to drain and exit "
+                                   f"({waited:.0f} of {EXTRA_DRAIN_TIMEOUT:.0f} s)")
+                st["lastWarning"] = (f"{name}: its extra prefill still had pods {waited:.0f} s after the slot's own "
+                                     f"prefill exited; deleted the slot anyway (check the extra prefill's node)")
+                acts.append(("delete", name))
+                return False, "extra prefill did not exit in time; deleting the slot anyway"
             return False, "prefill scaled to 0; waiting for it to exit"
         if now_state == "failed" or not o.get("listed"):
             acts.append(("delete", name))

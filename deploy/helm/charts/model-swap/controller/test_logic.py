@@ -632,3 +632,36 @@ def test_first_slot_is_verified_before_it_counts_as_serving():
     w = World(verify_fail={"lab-sw-f1"})
     w.run(V1, lambda w: w.status.get("phase") == "Failed")
     assert w.status["failedHash"] and not w.status.get("active")
+
+
+def test_a_stuck_extra_prefill_holds_the_decode_only_up_to_the_drain_timeout(monkeypatch):
+    """A pod of the extra prefill stuck terminating must not hang the swap: past EXTRA_DRAIN_TIMEOUT the slot is deleted
+    anyway, with a warning in status."""
+    monkeypatch.setattr(logic, "EXTRA_DRAIN_TIMEOUT", 5)
+    w = World(exit=2, extra_exit=10**6)
+    w.run(extra_spec(V1), serving(V1))
+    events = []
+    while not serving(V2)(w):
+        n = len(w.log)
+        w.step(extra_spec(V2))
+        events += [(e, w.t - 1, w.status.get("message")) for e in w.log[n:]]
+    t_own_gone = next(t for e, t, _ in events if e == ("r", "lab-sw-f1")) + 2       # exit=2 ticks after retire
+    t_del = next(t for e, t, _ in events if e == ("-", "lab-sw-f1"))
+    assert t_del - t_own_gone >= 5, "deleted before the drain timeout"
+    assert "deleted the slot anyway" in w.status["lastWarning"] and "lab-sw-f1" in w.status["lastWarning"]
+    assert "draining" not in w.status, "the drain clock was not cleared once the slot was gone"
+
+
+def test_the_drain_wait_says_how_long_it_has_waited():
+    st = {"phase": "DrainingOld", "gen": 2,
+          "old": {"slot": "lab-sw-f1", "kind": "full", "model": V1, "snapshot": snap(V1), "hash": "h1", "since": 0},
+          "bridge": {"slot": "lab-sw-b2", "kind": "bridge", "model": V2, "snapshot": snap(V2), "hash": "h2",
+                     "since": 0}}
+    slots = {"lab-sw-f1": {"state": "pending", "listed": False, "acked": False, "retired": True,
+                           "prefill": "missing", "extraPrefill": "present"},
+             "lab-sw-b2": {"state": "ready", "listed": True, "acked": True, "retired": False, "prefill": "present"}}
+    _, st = logic.decide("sw", spec(V2), st, slots, lambda pct: (True, ""), 100, {})
+    _, st = logic.decide("sw", spec(V2), st, slots, lambda pct: (True, ""), 160, {})
+    assert st["message"].endswith("(60 of 300 s)") and st["draining"] == {"lab-sw-f1": 100}
+    acts, st = logic.decide("sw", spec(V2), st, slots, lambda pct: (True, ""), 401, {})
+    assert ("delete", "lab-sw-f1") in acts and st["lastWarning"]

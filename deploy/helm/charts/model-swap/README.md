@@ -70,10 +70,11 @@ come from the same slot (`lib/llm/src/discovery/model.rs`).
   `/health`, and its `/metrics` has a `dynamo_frontend_worker_*` series for the slot's decode instance. With no live
   traffic the controller sends its own short probe requests.
 - **Then it must answer a real completion of its own** before anything is retired for it (0.5.0). Being routed to only
-  shows the frontend sent it a request, not that the answer was good. The controller sends, through every frontend
-  pod, one greedy "count from 1 to 20" completion pinned to each of the slot's prefills (its own and its extra
-  prefill) and its decode (`x-dynamo-prefill-instance-id`, `x-dynamo-worker-instance-id`, dp ranks 0; a pinned worker
-  that is gone fails the request instead of routing it elsewhere). All must answer 200 and count. Up to
+  shows the frontend sent it a request, not that the answer was good. Through every frontend pod, the controller
+  sends one greedy "count from 1 to 20" completion pinned to each prefill *that frontend lists* for the slot (its own
+  and, once that frontend has discovered it, the extra prefill) and the slot's decode (`x-dynamo-prefill-instance-id`,
+  `x-dynamo-worker-instance-id`, dp ranks 0; a pinned worker that is gone fails the request instead of routing it
+  elsewhere). Frontends discover workers independently, so each is asked only about the workers it knows. All must answer 200 and count. Up to
   `VERIFY_TRIES` (3) tries, one per 10 s tick; then the slot counts as failed (below), so the old model never goes
   for one that does not answer. Outcome in `status.verify`; request ids `dms-verify-<slot>-<try>-<prefill id>`.
 - **Removal is prefill first.** Without a prefill the slot is an incomplete worker set, so the frontend stops picking
@@ -81,7 +82,9 @@ come from the same slot (`lib/llm/src/discovery/model.rs`).
   requests in the first lab run (503 `no backend worker available`): the frontend does not move a request to another
   slot between prefill and decode. The extra prefill is deleted in the same step and drains on its own (graceful
   shutdown, up to 60 s); the slot's decode is deleted only once the pods of both prefills are gone (0.5.0; before, the
-  decode could go while the extra prefill was still handing it prefills).
+  decode could go while the extra prefill was still handing it prefills). That wait is capped at
+  `EXTRA_DRAIN_TIMEOUT` (300 s) from the moment the slot's own prefill has exited: past it, the slot is deleted
+  anyway and `status.lastWarning` (also in `status.history`) names the extra prefill that did not exit.
 - **Failure handling.** A bridge that fails, fails its completion check, or is not routed to within
   `readyTimeoutSeconds` (default 1800), is removed and the old model keeps serving. A full engine that fails `fullRetries + 1` times leaves the swap `Degraded`
   on the bridge. To retry, edit the spec again.
@@ -274,5 +277,6 @@ spec:
 ```bash
 cd deploy/helm/charts/model-swap/controller
 # The swap order against a simulated cluster. -c /dev/null skips the repo's pytest config (it needs pytest-benchmark).
-uv run --with pytest pytest -q -c /dev/null --rootdir . test_logic.py test_fetch.py
+uv run --with pytest --with kubernetes pytest -q -c /dev/null --rootdir . --confcutdir . \
+  test_logic.py test_fetch.py test_main.py
 ```
